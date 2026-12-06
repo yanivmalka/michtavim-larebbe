@@ -3,6 +3,7 @@ const MESSAGES = {
   LETTER_TOO_LONG: 'המכתב ארוך מדי (עד 8,000 תווים).',
   CATALOG_EMPTY: 'קטלוג האגרות ריק בשרת (npm run catalog).',
   SOURCE_BAD_RESPONSE: 'המאגר המקוון החזיר תשובה לא צפויה. נסו שוב.',
+  SOURCE_UNAVAILABLE: 'המאגר המקוון של האגרות אינו זמין כרגע. נסו שוב בעוד כמה דקות.',
   SOURCE_EMPTY_LETTER: 'האגרת שנבחרה ריקה במאגר. נסו שוב.',
   AI_REFUSED: 'לא ניתן היה להפיק הסבר למכתב זה.',
   AI_NOT_CONFIGURED: 'ההסבר והניתוח אינם מוגדרים בשרת עדיין (חסר מפתח Gemini).',

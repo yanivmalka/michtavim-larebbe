@@ -3,6 +3,7 @@ import {
   answerLetter, getPageImage, getPagePdf, getLetterPdf, getNeighborLetter, getTurnedPage, analyze, askFollowUp, translateAnalysis, translateLetters, acronyms, answerPhoto, transcribe, summarize, aramaic,
 } from './letters.js';
 import { userMessage } from './errors.js';
+import { reportError } from './alerts.js';
 import { whatsappRouter } from './whatsapp/webhook.js';
 import { cors } from './cors.js';
 import { lengthStats } from './igrot/lengths.js';
@@ -41,7 +42,7 @@ export function createApp(deps = {}) {
       res.json(await answerLetter({ letter, replyLanguage: lang }, deps));
     } catch (err) {
       const e = userMessage(err);
-      if (e.status >= 500) console.error(err);
+      if (e.status >= 500) reportError(err, e, req);
       res.status(e.status).json({ error: e.code, message: e.message });
     }
   });
@@ -56,7 +57,7 @@ export function createApp(deps = {}) {
       res.json({ letter });
     } catch (err) {
       const e = userMessage(err);
-      console.error(err);
+      if (e.status >= 500) reportError(err, e, req);
       res.status(e.status).json({ error: e.code, message: e.message });
     }
   });
@@ -69,7 +70,7 @@ export function createApp(deps = {}) {
       res.json(await fn(req.body || {}, deps.ai));
     } catch (err) {
       const e = userMessage(err);
-      if (e.status >= 500) console.error(err);
+      if (e.status >= 500) reportError(err, e, req);
       res.status(e.status).json({ error: e.code, message: e.message });
     }
   };
@@ -90,6 +91,7 @@ export function createApp(deps = {}) {
       res.json(await summarize(req.body || {}, deps.ai));
     } catch (err) {
       const e = userMessage(err);
+      if (e.status >= 500) reportError(err, e, req);
       res.status(e.status).json({ error: e.code, message: e.message });
     }
   });
@@ -149,5 +151,13 @@ export function createApp(deps = {}) {
     },
   }]));
   app.use(express.static(publicDir));
+  // errors passed on with next(e) (page images, PDFs, page turning): log + mail, then a plain 500
+  app.use((err, req, res, _next) => {
+    const e = { status: 500, code: 'INTERNAL', message: 'אירעה שגיאה. נסו שוב בעוד רגע.' };
+    if (err?.type === 'entity.too.large' || err?.status === 400 || err?.status === 413) return res.sendStatus(err.status || 400);
+    reportError(err, e, req);
+    if (res.headersSent) return;
+    res.status(500).json({ error: e.code, message: e.message });
+  });
   return app;
 }
