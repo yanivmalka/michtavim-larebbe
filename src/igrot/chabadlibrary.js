@@ -7,12 +7,35 @@ const UA = 'michtavim-larebbe/0.2 (+https://github.com/yanivmalka/michtavim-lare
 
 export const viewerUrl = (id) => `${BASE}/${id}`;
 
-async function main(path, fetchFn = fetch) {
-  const res = await fetchFn(`${BASE}/api/main?path=${encodeURIComponent(path)}`, {
-    headers: { 'User-Agent': UA, Accept: 'application/json' },
-  });
-  if (!res.ok) throw new Error(`SOURCE_HTTP_${res.status}`);
-  const body = await res.json();
+const TIMEOUT_MS = 15000;
+const RETRY_WAIT_MS = [800, 2500]; // two more tries after the first
+
+/**
+ * The library answers slowly or drops the connection now and then; a broken connection used to
+ * reach the user as the general "אירעה שגיאה". Each try is limited in time; a network failure or a
+ * 5xx is tried again, and if all fail the error is SOURCE_UNAVAILABLE (a clear message).
+ */
+async function getJson(url, fetchFn, wait = RETRY_WAIT_MS) {
+  let last;
+  for (let attempt = 0; attempt <= wait.length; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, wait[attempt - 1]));
+    let res;
+    try {
+      res = await fetchFn(url, {
+        headers: { 'User-Agent': UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+    } catch (err) { last = err; continue; } // no connection / timed out
+    if (res.status >= 500 || res.status === 429) { last = new Error(`SOURCE_HTTP_${res.status}`); continue; }
+    if (!res.ok) throw new Error(`SOURCE_HTTP_${res.status}`);
+    try { return await res.json(); } catch (err) { last = err; continue; } // cut off mid-body
+  }
+  if (/^SOURCE_HTTP_/.test(last?.message || '')) throw last;
+  throw new Error('SOURCE_UNAVAILABLE', { cause: last });
+}
+
+async function main(path, fetchFn = fetch, wait) {
+  const body = await getJson(`${BASE}/api/main?path=${encodeURIComponent(path)}`, fetchFn, wait);
   if (!body?.content) throw new Error('SOURCE_BAD_RESPONSE');
   return body.content;
 }

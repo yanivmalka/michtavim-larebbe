@@ -24,6 +24,11 @@ services:
         value: claude-opus-5-5
       - key: CLAUDE_EFFORT
         value: medium
+      # e-mail alert on server errors (Resend) – fill in the dashboard
+      - key: RESEND_API_KEY
+        sync: false
+      - key: ALERT_EMAIL
+        sync: false
       # WhatsApp (optional) – fill in the dashboard when ready
       - key: WHATSAPP_TOKEN
         sync: false
