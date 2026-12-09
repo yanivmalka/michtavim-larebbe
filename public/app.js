@@ -32,9 +32,12 @@ function askServer() {
 // the language the explanation is written in ('' = the language of the letter); remembered on this device
 const LANGS = [['', 'שפת המכתב'], ['he', 'עברית'], ['en', 'English'], ['ru', 'Русский'], ['fr', 'Français'], ['es', 'Español']];
 const langName = (code) => LANGS.find(([v]) => v === code)?.[1] || code;
+// The analysis is written in the app's language (Hebrew) unless the user asks otherwise for that one answer.
+// Until Dec 2026 a translation also set this for every later analysis (owner: they all came out in English),
+// so a language stored by an older version is dropped.
 let replyLang = '';
-try { replyLang = localStorage.getItem('mlr-lang') || ''; } catch { /* ignore */ }
-function setReplyLang(v) { replyLang = v; try { localStorage.setItem('mlr-lang', v); } catch { /* ignore */ } }
+try { localStorage.removeItem('mlr-lang'); } catch { /* ignore */ }
+function setReplyLang(v) { replyLang = v; }
 
 const convById = (id) => state.convs.find((c) => c.id === id);
 const entriesOf = (id) => state.entries.filter((e) => e.conv === id);
@@ -1264,8 +1267,7 @@ function langSelect(entry) {
       toast(a.explanation ? 'ניתוחים חדשים ייכתבו בשפת המכתב.' : 'הניתוח ייכתב בשפת המכתב.');
       return;
     }
-    a.replyLanguage = v;
-    setReplyLang(v);
+    a.replyLanguage = v; // this answer only – other analyses stay in the app's language
     const st = trStatus(a, v);
     if (st.missing.length && !owner) { entry.trLang = v; save(); render(); toast('רק כותב המכתב יכול לבקש תרגום.'); return; }
     translatePage(entry, v).then(() => {
@@ -1659,7 +1661,14 @@ function renderSoon() { // many snapshots can arrive at once
   });
 }
 
+let signedInBefore = false;
+try { signedInBefore = localStorage.getItem('mlr-signed-in') === '1'; } catch { /* ignore */ }
+let authKnown = false;
 async function onUserChanged(u) {
+  const first = !authKnown; authKnown = true;
+  if (!u && first && signedInBefore && state.convs.some((c) => c.cloud)) {
+    toast('⚠️ החיבור לחשבון Google נותק – הודעות בשיחות משותפות לא יתעדכנו. לחצו להתחברות מחדש', openSettings, 10000);
+  }
   user = u;
   try { localStorage.setItem('mlr-signed-in', u ? '1' : ''); } catch { /* ignore */ }
   paintAccount();
@@ -1781,7 +1790,16 @@ function watchAll() {
     // conversations deleted, or that we left / were removed from
     for (const c of state.convs.filter((x) => x.cloud && !ids.has(x.id))) dropConv(c.id);
     save(); renderSoon();
-  }, (e) => console.warn('conversations', e));
+  }, (e) => { console.warn('conversations', e); rewatchLater(); });
+}
+
+/** Firestore ends a listener for good on an error; start everything again a little later. */
+let rewatchTimer = null;
+let rewatchWarned = false;
+function rewatchLater() {
+  if (!rewatchWarned) { rewatchWarned = true; toast('הסנכרון עם החשבון נקטע – מתחבר מחדש…'); }
+  clearTimeout(rewatchTimer);
+  rewatchTimer = setTimeout(() => { if (user && cloud) { watchAll(); prefsWatcher = cloud.watchPrefs(onPrefs, (e) => console.warn('backup', e)); } }, 8000);
 }
 
 function watchOne(id) {
@@ -1806,7 +1824,11 @@ function watchOne(id) {
       state.messages = state.messages.filter((m) => m.conv !== id).concat(list.map((m) => ({ ...m, conv: id })));
       save(); renderSoon();
     },
-    onError: (e) => console.warn('conversation', id, e),
+    onError: (e) => {
+      console.warn('conversation', id, e);
+      convWatchers.get(id)?.(); convWatchers.delete(id);
+      if (e?.code !== 'permission-denied') rewatchLater(); // denied = we were removed; the list watcher drops it
+    },
   }));
 }
 
@@ -1881,7 +1903,7 @@ async function joinNow() {
   }
   pendingJoin = null;
   try {
-    if (!convById(j.id)) await cloud.joinConv(j.id, j.token);
+    if (!convById(j.id)?.members?.includes(user.uid)) await cloud.joinConv(j.id, j.token); // a copy on the device is not membership
     go({ name: 'chat', id: j.id });
   } catch (e) {
     alert('לא ניתן היה להצטרף לשיחה. ייתכן שהקישור בוטל או שגוי.');
@@ -3674,8 +3696,6 @@ input.addEventListener('keydown', (e) => {
 pendingJoin = readJoinLink(location.pathname);
 if (pendingJoin) history.replaceState(null, '', '/');
 // signed in before on this device: connect straight away
-let signedInBefore = false;
-try { signedInBefore = localStorage.getItem('mlr-signed-in') === '1'; } catch { /* ignore */ }
 if (signedInBefore || state.convs.some((c) => c.cloud)) loadCloud().catch((e) => console.warn('cloud', e));
 if (pendingJoin) joinNow();
 
