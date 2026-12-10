@@ -27,9 +27,13 @@ export function userMessage(err) {
   const code = err?.message || '';
   if (MESSAGES[code]) {
     const status = /^(LETTER|QUESTION|PAGE|LANGUAGE|NOTHING|PHOTO|VOICE_(BAD|EMPTY))/.test(code) ? 400 : code === 'AI_RATE_LIMIT' ? 429 : 503;
-    return { status, code, message: MESSAGES[code] };
+    // worth trying again by itself a little later (the app counts down and tries again)
+    const retry = code === 'AI_EMPTY' || code === 'AI_TRUNCATED' ? 5 : code === 'SOURCE_UNAVAILABLE' ? 20 : 0;
+    return { status, code, message: MESSAGES[code], ...(retry && { retry }) };
   }
   if (err?.status === 429) return { status: 429, code: 'AI_RATE_LIMIT', message: MESSAGES.AI_RATE_LIMIT };
+  const timedOut = err?.name === 'AbortError' || /timeout|timed out|aborted|fetch failed|ECONNRESET/i.test(err?.message || '');
+  if (timedOut && !err?.status) return { status: 503, code: 'AI_BUSY', message: 'שירות ה-AI לא הגיב בזמן.', retry: 8 };
   if (code.startsWith('SOURCE_HTTP_')) return { status: 502, code, message: 'לא ניתן היה להוריד את האגרת מהמאגר המקוון. נסו שוב.' };
   // errors from the AI provider (Gemini / Claude): say what went wrong, without any key
   const providerStatus = Number(err?.status || err?.code);
@@ -43,7 +47,9 @@ export function userMessage(err) {
           : providerStatus === 429 ? 'מכסת הבקשות החינמית נוצלה זמנית. '
             : providerStatus === 503 ? 'שירות ה-AI עמוס כרגע (בכל המודלים שנוסו). נסו שוב בעוד כמה דקות. ' : '';
     const message = hint && providerStatus >= 429 ? hint.trim() : `${hint}שגיאה משירות ה-AI (${providerStatus}): ${detail}`;
-    return { status: providerStatus === 429 ? 429 : 502, code: 'AI_PROVIDER_ERROR', message };
+    // busy, out of quota or a model that went missing: passing, so the app tries again by itself
+    const retry = providerStatus === 429 ? 30 : providerStatus >= 500 || providerStatus === 404 ? 10 : 0;
+    return { status: providerStatus === 429 ? 429 : 502, code: 'AI_PROVIDER_ERROR', message, ...(retry && { retry }) };
   }
   return { status: 500, code: 'INTERNAL', message: 'אירעה שגיאה. נסו שוב בעוד רגע.' };
 }

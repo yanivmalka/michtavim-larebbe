@@ -27,21 +27,65 @@ const getClient = () => (client ??= new GoogleGenAI({
 }));
 
 const RETRYABLE = new Set([404, 429, 500, 503, 504]);
-/** Runs `call(model)` on each model in turn until one answers. */
+const MISSING_FOR = 6 * 3600e3; // a model Google answered 404 for is skipped for a while
+const missing = new Map(); // model → until when it is skipped
+let discovered = []; // models the key can use (models.list), newest first – a fallback when the whole chain is gone
+const isTimeout = (err) => err?.name === 'AbortError' || /timeout|timed out|aborted/i.test(err?.message || '');
+/** How useful an error is to the user: a busy / out-of-quota model says "try again", a missing one does not. */
+const weight = (err) => (Number(err?.status) === 404 ? 0 : isTimeout(err) ? 2 : Number(err?.status) === 429 ? 3 : 1);
+
+/**
+ * Runs `call(model)` on each model in turn until one answers. Models that answered 404 ("not found" – retired or
+ * renamed by Google) are skipped for a few hours; if every model of the chain is gone, the models the key can use
+ * (found on start-up) are tried. When all fail, the error reported is a busy / quota one rather than a 404,
+ * so the app can say "busy, trying again" instead of "model not found".
+ */
 export async function withFallback(call, models = modelChain()) {
-  let lastError;
-  for (const model of models) {
+  const now = Date.now();
+  let list = models.filter((m) => !(missing.get(m) > now));
+  if (!list.length) list = discovered.filter((m) => !models.includes(m)).slice(0, 3);
+  if (!list.length) list = models;
+  let best;
+  for (const model of list) {
     try {
       return await call(model);
     } catch (err) {
-      lastError = err;
       const status = Number(err?.status);
-      const timedOut = err?.name === 'AbortError' || /timeout|timed out|aborted/i.test(err?.message || '');
-      if (!RETRYABLE.has(status) && !timedOut) throw err;
+      if (!RETRYABLE.has(status) && !isTimeout(err)) throw err;
+      if (status === 404) missing.set(model, Date.now() + MISSING_FOR);
+      if (!best || weight(err) >= weight(best)) best = err;
       console.warn(`gemini: ${model} unavailable (${status || 'timeout'}), trying the next model`);
     }
   }
-  throw lastError;
+  throw best;
+}
+/** For tests. */
+export const resetModelState = () => { missing.clear(); discovered = []; };
+
+/**
+ * Asks Google which models the key can use (on start-up and twice a day): the chain's models that are not there
+ * are skipped at once instead of failing a user's request first, and the newest Flash models become a fallback.
+ */
+export async function discoverModels(list = () => getClient().models.list({ config: { pageSize: 200 } })) {
+  if (!geminiAvailable()) return null;
+  try {
+    const names = [];
+    for await (const m of await list()) {
+      const name = String(m?.name || '').replace(/^models\//, '');
+      if (name && /gemini/.test(name) && (!m.supportedActions || m.supportedActions.includes('generateContent'))) names.push(name);
+    }
+    if (!names.length) return null;
+    const until = Date.now() + MISSING_FOR;
+    const chain = modelChain();
+    // an alias (…-latest) may not be listed: only models with a version number are judged by the list
+    for (const m of chain) if (!/latest$/.test(m) && !names.includes(m)) { missing.set(m, until); console.warn(`gemini: ${m} is not offered to this key – skipped`); }
+    discovered = names.filter((n) => /flash/.test(n) && !/(tts|image|audio|live|embed|preview|exp)/.test(n))
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+    return names;
+  } catch (err) {
+    console.warn('gemini: could not list models', err?.status || err?.message);
+    return null;
+  }
 }
 
 // Gemini's schema dialect has no additionalProperties
