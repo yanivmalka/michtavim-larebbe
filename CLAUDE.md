@@ -102,7 +102,7 @@ The keystore itself is **not** in git – the owner keeps it; losing it forces e
 - Light Gemini models sometimes mix in wrong-script characters; consider a stronger model or Claude for production.
 - Page maps: pages missing from some scans are shown as blank facing pages; maps built before footnote placement (no `footnotes: true`) show pages without footnotes until regenerated; the author's own notes at the end of a letter stay with its last page; volumes beyond 28 have no text source in the catalog.
 - Before a public release: written permission from Kehot for the letters' text (the printed volumes reserve all rights).
-- **Publish the new `analyses` rule** (firestore.rules) in the Firebase console – until then shared analyses stay inside the letter.
+- The `analyses` rule was published in the Firebase console (Dec 2026, from Chrome); shared analyses are fetched on demand – not yet seen working with a real participant.
 - Dec 2026 touch gestures on the page, emoji panel, auto-update download: tested in headless Chromium (CDP touch), not yet on a real phone.
 - Persistent disk on Render, WhatsApp setup, Play Store release build. (`lengths.js` is no longer needed for the draw.)
 - Answers saved before the spec change (`/api/answers/...`) cannot be redrawn or paged.
