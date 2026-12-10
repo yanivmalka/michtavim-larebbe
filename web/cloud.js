@@ -7,7 +7,7 @@ import {
 } from 'firebase/auth';
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager, memoryLocalCache,
-  connectFirestoreEmulator, collection, doc, query, where, orderBy, onSnapshot, setDoc, updateDoc, deleteDoc, getDocs,
+  connectFirestoreEmulator, collection, doc, query, where, orderBy, onSnapshot, setDoc, updateDoc, deleteDoc, getDocs, getDoc,
   writeBatch, arrayUnion, arrayRemove, serverTimestamp,
 } from 'firebase/firestore';
 
@@ -95,8 +95,9 @@ export const renameConv = (id, title) => updateDoc(convRef(id), { title, updated
 
 /** Owner: deletes the conversation for everyone. */
 export async function deleteConv(id) {
-  for (const sub of ['entries', 'messages']) {
-    const snap = await getDocs(collection(db, 'convs', id, sub));
+  for (const sub of ['entries', 'messages', 'analyses']) {
+    let snap;
+    try { snap = await getDocs(collection(db, 'convs', id, sub)); } catch (e) { if (sub === 'analyses') continue; throw e; }
     for (let k = 0; k < snap.docs.length; k += 400) {
       const batch = writeBatch(db);
       snap.docs.slice(k, k + 400).forEach((d) => batch.delete(d.ref));
@@ -111,16 +112,49 @@ const preview = (e) => (e.a ? `✉️ ${e.a.title}` : e.q).slice(0, 120);
 const cleanEntry = (e) => {
   // personal flags stay on the device
   const {
-    pending, fav, collapsed, showMore, textOpen, analysisOpen, translationOpen, followupsOpen, analysisClosed, followupsClosed, translating, trBusy, trLang, unread, tagsOpen, lang, conv, draft, transcribing, preparing, t0, qOpen, qLocked, ...rest
+    pending, fav, collapsed, showMore, textOpen, analysisOpen, translationOpen, followupsOpen, analysisClosed, followupsClosed, translating, trBusy, anaRemote, anaDeleted, pickedOpen, trLang, unread, tagsOpen, lang, conv, draft, transcribing, preparing, t0, qOpen, qLocked, ...rest
   } = e;
   return JSON.parse(JSON.stringify(rest));
 };
+/**
+ * The analysis of an answer (explanation, key quote, passages, follow-up questions) is kept in its own document,
+ * convs/{id}/analyses/{entry id}, so a participant's app downloads it only when the analysis is opened. The letter
+ * keeps a flag (a.anaRef). If the account's rules do not allow that document yet, the analysis stays in the letter.
+ */
+const ANA_KEYS = ['explanation', 'translation', 'keyQuote', 'highlights', 'sourcesFound', 'sourcesTotal'];
+let anaApart = true; // false once the rules refused the analyses document (not published yet)
+const anaRef = (convId, id) => doc(db, 'convs', convId, 'analyses', id);
 export async function saveEntry(convId, entry) {
-  await setDoc(doc(db, 'convs', convId, 'entries', entry.id), cleanEntry(entry));
+  const data = cleanEntry(entry);
+  const a = data.a;
+  if (a && anaApart && a.explanation) {
+    try {
+      const part = Object.fromEntries(ANA_KEYS.filter((k) => a[k] !== undefined).map((k) => [k, a[k]]));
+      await setDoc(anaRef(convId, entry.id), { a: part, followups: data.followups || [], ts: Date.now() });
+      for (const k of ANA_KEYS) delete a[k];
+      delete data.followups;
+      a.anaRef = true;
+    } catch (e) {
+      if (e?.code === 'permission-denied') anaApart = false; else throw e;
+    }
+  } else if (a && !a.explanation && a.anaRef && entry.anaDeleted) {
+    // the analysis was deleted: its document goes too (one only not brought to this device yet is left alone)
+    await deleteDoc(anaRef(convId, entry.id)).catch(() => {});
+    delete a.anaRef;
+  }
+  await setDoc(doc(db, 'convs', convId, 'entries', entry.id), data);
   await updateDoc(convRef(convId), { lastTs: entry.ts, lastPreview: preview(entry) });
 }
+/** The analysis kept apart (see saveEntry), or null. */
+export async function getAnalysis(convId, id) {
+  const snap = await getDoc(anaRef(convId, id));
+  return snap.exists() ? snap.data() : null;
+}
 /** Owner: removes a letter and its answer (also used when moving it to another conversation). */
-export const deleteEntry = (convId, id) => deleteDoc(doc(db, 'convs', convId, 'entries', id));
+export async function deleteEntry(convId, id) {
+  await deleteDoc(doc(db, 'convs', convId, 'entries', id));
+  await deleteDoc(anaRef(convId, id)).catch(() => {});
+}
 
 // ---------- chat between the participants ----------
 export async function sendMessage(convId, { id, text, ts, replyTo }) {

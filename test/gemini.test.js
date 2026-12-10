@@ -33,3 +33,29 @@ test('GEMINI_MODEL goes first, without duplicates', () => {
   assert.equal(chain.filter((m) => m === 'gemini-2.5-flash').length, 1);
   delete process.env.GEMINI_MODEL;
 });
+
+test('a model that answered 404 is skipped next time, and a busy error wins over "not found"', async () => {
+  const { resetModelState } = await import('../src/ai/gemini.js');
+  resetModelState();
+  const tried = [];
+  await assert.rejects(withFallback(async (m) => { tried.push(m); throw fail(m === 'x' ? 503 : 404); }, ['x', 'gone']), (e) => e.status === 503);
+  tried.length = 0;
+  const out = await withFallback(async (m) => { tried.push(m); return m; }, ['gone', 'x']);
+  assert.equal(out, 'x');
+  assert.deepEqual(tried, ['x']);
+  resetModelState();
+});
+
+test('models not offered to the key are skipped before anyone asks', async () => {
+  const { discoverModels, resetModelState } = await import('../src/ai/gemini.js');
+  resetModelState();
+  process.env.GEMINI_API_KEY = 'test';
+  process.env.GEMINI_MODELS = 'gemini-flash-latest,gemini-9-flash-old,gemini-2.5-flash';
+  const names = await discoverModels(async () => [{ name: 'models/gemini-2.5-flash' }, { name: 'models/gemini-3-flash' }]);
+  assert.ok(names.includes('gemini-3-flash'));
+  const tried = [];
+  await withFallback(async (m) => { tried.push(m); if (m !== 'gemini-2.5-flash') throw fail(503); return m; });
+  assert.deepEqual(tried, ['gemini-flash-latest', 'gemini-2.5-flash']); // the unlisted versioned model is skipped, the alias is kept
+  delete process.env.GEMINI_API_KEY; delete process.env.GEMINI_MODELS;
+  resetModelState();
+});

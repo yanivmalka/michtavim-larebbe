@@ -43,6 +43,12 @@ service cloud.firestore {
         allow write: if signedIn() && conv(cid).owner == uid();
       }
 
+      // the analysis of an answer, kept apart so a participant's app downloads it only when it is opened
+      match /analyses/{eid} {
+        allow read: if memberOf(cid);
+        allow write: if signedIn() && conv(cid).owner == uid();
+      }
+
       // chat between the participants
       match /messages/{mid} {
         allow read: if memberOf(cid);

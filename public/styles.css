@@ -581,3 +581,36 @@ details.ana-part details.ana-part { margin-inline-start: 4px; }
 .conv.new .conv-title { font-weight: 800; }
 .conv.new .conv-preview { color: var(--text); font-weight: 600; }
 .conv-new { flex: none; padding: 1px 8px; border-radius: 10px; background: var(--ok); color: #fff; font-size: .72rem; font-weight: 700; }
+
+/* the letters' text, closed: its beginning (three lines) with "המשך קריאה" */
+.letters-peek { padding: 2px 0 6px; }
+.letters-peek[hidden] { display: none; }
+.peek-text { white-space: pre-line; font-size: calc(15px * var(--rs, 1)); line-height: 1.55; cursor: pointer;
+  display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.peek-more { margin-top: 2px; font-weight: 600; }
+
+/* the analysis: a passing error tries again by itself after a countdown */
+.retry-row { display: flex; align-items: center; gap: 12px; margin-top: 4px; color: var(--muted); }
+
+/* the page in the chat, on a touch screen: the finger scrolls the chat; the page moves only by a gentle sideways move,
+   or after the finger rested on it a moment (app.js) – so the chat is not caught by the page */
+@media (pointer: coarse) {
+  .page-scroll { overflow: hidden; touch-action: pan-y; overscroll-behavior: auto; }
+}
+.page-wrap.grabbing .page-scroll { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* minimize / expand all: the box glyph with a small double arrow beside it */
+body[data-view="chat"] #collapse-all:not([hidden]) { display: inline-flex; align-items: center; gap: 1px; }
+#collapse-all .ca-arrow { margin-inline-start: -2px; }
+
+/* emoji: a panel above the letter box (in place of the keyboard) */
+.emoji-panel { margin: 0 8px 4px; background: var(--them); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; display: flex; flex-direction: column; }
+.emoji-panel[hidden], body:not([data-view="chat"]) .emoji-panel { display: none; }
+.emoji-tabs { display: flex; gap: 2px; padding: 4px 6px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
+.emoji-tab { flex: none; width: 40px; height: 36px; border: 0; border-radius: 10px; background: none; font-size: 1.25rem; cursor: pointer; opacity: .6; }
+.emoji-tab.on { opacity: 1; background: var(--input); }
+.emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(42px, 1fr)); max-height: 34dvh; overflow-y: auto; padding: 4px; }
+.emoji { height: 44px; border: 0; background: none; font-size: 1.6rem; line-height: 1; cursor: pointer; border-radius: 10px;
+  font-family: "Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif; }
+.emoji:active { background: var(--input); }
+#emoji-btn.on { color: var(--accent); }

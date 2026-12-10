@@ -9,6 +9,7 @@ import { cors } from './cors.js';
 import { lengthStats } from './igrot/lengths.js';
 import { loadCatalog } from './igrot/catalog.js';
 import { appUpdateRouter } from './appUpdate.js';
+import { provider as aiProvider } from './ai/index.js';
 
 /** Tiny in-memory limiter: at most `max` calls per key per window. */
 function rateLimit({ max, windowMs }) {
@@ -43,7 +44,7 @@ export function createApp(deps = {}) {
     } catch (err) {
       const e = userMessage(err);
       if (e.status >= 500) reportError(err, e, req);
-      res.status(e.status).json({ error: e.code, message: e.message });
+      res.status(e.status).json({ error: e.code, message: e.message, retry: e.retry });
     }
   });
 
@@ -58,7 +59,7 @@ export function createApp(deps = {}) {
     } catch (err) {
       const e = userMessage(err);
       if (e.status >= 500) reportError(err, e, req);
-      res.status(e.status).json({ error: e.code, message: e.message });
+      res.status(e.status).json({ error: e.code, message: e.message, retry: e.retry });
     }
   });
 
@@ -71,7 +72,7 @@ export function createApp(deps = {}) {
     } catch (err) {
       const e = userMessage(err);
       if (e.status >= 500) reportError(err, e, req);
-      res.status(e.status).json({ error: e.code, message: e.message });
+      res.status(e.status).json({ error: e.code, message: e.message, retry: e.retry });
     }
   };
   app.post('/api/analysis', aiRoute((b, d) => analyze(b, d)));
@@ -92,7 +93,7 @@ export function createApp(deps = {}) {
     } catch (err) {
       const e = userMessage(err);
       if (e.status >= 500) reportError(err, e, req);
-      res.status(e.status).json({ error: e.code, message: e.message });
+      res.status(e.status).json({ error: e.code, message: e.message, retry: e.retry });
     }
   });
 
@@ -133,6 +134,8 @@ export function createApp(deps = {}) {
   app.use('/api/app', appUpdateRouter(deps.appUpdate));
 
   app.get('/healthz', (_req, res) => res.json({ ok: true }));
+  // the app calls this when it opens: wakes the server (Render's free instance sleeps) before the user asks for anything
+  app.get('/api/warmup', (_req, res) => res.set('Cache-Control', 'no-store').json({ ok: true, ai: Boolean(aiProvider()) }));
   app.get('/api/stats', (_req, res) => {
     const total = loadCatalog().reduce((n, v) => n + v.letters.length, 0);
     res.json({ letterLengths: lengthStats(total) });

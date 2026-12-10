@@ -46,6 +46,14 @@ test('only the owner writes letters to the Rebbe', async () => {
   await assertFails(updateDoc(doc(as(FRIEND), 'convs/c1/entries/e1'), { q: 'שונה' }));
 });
 
+test('the analysis kept apart: participants read it, only the owner writes it', async () => {
+  await assertSucceeds(setDoc(doc(as(OWNER), 'convs/c1/analyses/e1'), { a: { explanation: 'הסבר' }, followups: [], ts: 5 }));
+  await assertSucceeds(getDoc(doc(as(FRIEND), 'convs/c1/analyses/e1')));
+  await assertFails(getDoc(doc(as(STRANGER), 'convs/c1/analyses/e1')));
+  await assertFails(setDoc(doc(as(FRIEND), 'convs/c1/analyses/e1'), { a: { explanation: 'אחר' } }));
+  await assertSucceeds(deleteDoc(doc(as(OWNER), 'convs/c1/analyses/e1')));
+});
+
 test('participants chat in their own name only', async () => {
   await assertSucceeds(setDoc(doc(as(FRIEND), 'convs/c1/messages/m2'), { uid: FRIEND, text: 'תודה', ts: 4 }));
   await assertFails(setDoc(doc(as(FRIEND), 'convs/c1/messages/m3'), { uid: OWNER, text: 'מתחזה', ts: 4 }));

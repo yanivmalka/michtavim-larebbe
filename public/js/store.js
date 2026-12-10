@@ -48,6 +48,15 @@ export const state = loadState();
  * at once when the app goes to the background or closes.
  */
 let saveTimer = 0;
+// An analysis brought from the account on demand (a shared chat) is not written to the device: it is fetched again when opened.
+const ANA_KEYS = ['explanation', 'translation', 'keyQuote', 'highlights', 'sourcesFound', 'sourcesTotal'];
+function lean(e) {
+  if (!e.anaRemote || !e.a) return e;
+  const { anaRemote, followups, ...rest } = e;
+  const a = { ...e.a };
+  for (const k of ANA_KEYS) delete a[k];
+  return { ...rest, a };
+}
 export function save() {
   // keep favourites forever; trim the oldest of the rest
   const extra = state.entries.filter((e) => !e.fav).length - MAX_ENTRIES;
@@ -60,7 +69,7 @@ export function save() {
 export function flushSave() {
   if (!saveTimer) return;
   clearTimeout(saveTimer); saveTimer = 0;
-  try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* storage full or blocked */ }
+  try { localStorage.setItem(STORE, JSON.stringify({ ...state, entries: state.entries.map(lean) })); } catch { /* storage full or blocked */ }
 }
 addEventListener('pagehide', flushSave);
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });

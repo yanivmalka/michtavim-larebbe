@@ -2,9 +2,9 @@
 // The shell is served from the cache; every opening fetches a fresh copy of the whole shell in the background
 // and swaps it in together (never a mix of old and new files), so a new version shows on the next opening.
 // API calls always go to the network.
-const CACHE = 'mlr-v39';
+const CACHE = 'mlr-v40';
 const SHELL = ['/', '/index.html', '/styles.css', '/config.js', '/app.js', '/rashei-teivot.js', '/aramaic.js', '/lang-detect.js', '/firebase-config.js',
-  '/js/dom.js', '/js/sounds.js', '/js/util.js', '/js/store.js', '/js/pageImages.js', '/js/media.js', '/js/speech.js',
+  '/js/dom.js', '/js/sounds.js', '/js/util.js', '/js/store.js', '/js/pageImages.js', '/js/media.js', '/js/speech.js', '/js/emoji.js',
   '/vendor/cloud.js', '/icon.svg', '/manifest.webmanifest'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) => e.waitUntil(
@@ -22,7 +22,13 @@ function refreshShell() {
       return [u, r];
     }));
     const c = await caches.open(CACHE);
+    // did anything change? then the open page is told: it offers to reload into the new version
+    const changed = (await Promise.all(fresh.map(async ([u, r]) => {
+      const old = await c.match(u);
+      return !old || (await old.text()) !== (await r.clone().text());
+    }))).some(Boolean);
     await Promise.all(fresh.map(([u, r]) => c.put(u, r)));
+    if (changed) for (const client of await self.clients.matchAll({ type: 'window' })) client.postMessage({ shellUpdated: true });
   })().catch(() => {}).finally(() => { refreshing = null; });
   return refreshing;
 }

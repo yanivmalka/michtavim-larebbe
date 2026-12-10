@@ -5,7 +5,8 @@ import { $, el, askText } from './js/dom.js';
 import { SOUND } from './js/sounds.js';
 import { newId, dayKey, dayLabel, normSearch, fmtDur } from './js/util.js';
 import { state, save, TAGS } from './js/store.js';
-import { loadPageImage, pageImgs } from './js/pageImages.js';
+import { loadPageImage, loadPageHalf, pageImgs } from './js/pageImages.js';
+import { setupEmoji } from './js/emoji.js';
 import { media, imgKey, audKey, mediaUrl, mediaUrls } from './js/media.js';
 import { speakButton, toggleSpeak, stopSpeaking, canSpeak, speechRate, setSpeechRate } from './js/speech.js';
 
@@ -375,12 +376,14 @@ function paintLightbox() {
     lb.spec = page.spec; lb.enter = 0;
   }
   if (sides) lb.side = Math.max(0, Math.min(lb.side, sides.length - 1));
-  const src = pageImageUrl(lb.entry, page, sides ? sides[lb.side].side : '');
+  const side = sides ? sides[lb.side].side : '';
+  const src = pageImageUrl(lb.entry, page, side);
   if (img.dataset.url === src) { lb.want = src; $('lightbox').classList.remove('loading'); } else if (lb.want !== src) {
-    // the page shown stays until the next one has arrived whole; meanwhile a spinner turns over it
+    // the page shown stays until the next one has arrived whole; meanwhile a spinner turns over it.
+    // One page of a spread is cut from the spread's image the chat already has – no wait for the server.
     lb.want = src;
     $('lightbox').classList.add('loading');
-    loadPageImage(src).then((local) => {
+    (side ? loadPageHalf(pageImageUrl(lb.entry, page), side, src) : loadPageImage(src)).then((local) => {
       if (lb.want !== src || lb.pager !== p) return;
       setLightboxScale(1); lb.fitWidth = 0;
       img.src = local; img.dataset.url = src;
@@ -735,7 +738,20 @@ function pageTextSection(entry, pager) {
     el('div', { className: 'pager' }, prev, where, next), // RTL: first = right
     home,
     body);
-  box.addEventListener('toggle', () => { entry.textOpen = box.open; save(); });
+  // closed: the beginning of the text shows under the row, with "המשך" that opens it whole
+  const peekText = el('div', { className: 'peek-text', dir: 'auto' });
+  const peekMore = el('button', { type: 'button', className: 'link-btn peek-more', textContent: 'המשך קריאה ▾' });
+  const peek = el('div', { className: 'letters-peek' }, peekText, peekMore);
+  const openText = () => { box.open = true; };
+  peekMore.addEventListener('click', openText);
+  peekText.addEventListener('click', openText);
+  const paintPeek = () => {
+    const page = currentPage(pager);
+    peekText.textContent = (page.letters || []).map((l) => `${l.startsOnPage !== false ? `${l.number}. ` : ''}${l.pageText || ''}`).join('\n').trim();
+    peek.hidden = box.open || !peekText.textContent;
+  };
+  box.addEventListener('toggle', () => { entry.textOpen = box.open; save(); paintPeek(); });
+  const wrap = el('div', { className: 'letters-wrap' }, box, peek);
 
   const fullLetter = (l, spec) => {
     const btn = el('button', { type: 'button', className: 'link-btn', textContent: '📜 האגרת המלאה' });
@@ -771,6 +787,7 @@ function pageTextSection(entry, pager) {
         fullBox));
     }
     if (!page.letters?.length) body.append(el('div', { className: 'note', textContent: 'הטקסט של עמוד זה אינו זמין.' }));
+    paintPeek();
   };
   prev.addEventListener('click', () => turnPager(pager, -1));
   next.addEventListener('click', () => turnPager(pager, 1));
@@ -789,7 +806,7 @@ function pageTextSection(entry, pager) {
   }, { passive: true });
 
   paint();
-  return { box, paint, nav };
+  return { box: wrap, paint, nav };
 }
 
 // ---------- text size of the letter and the analysis – pinch, or the Aa slider; applies to all chats ----------
@@ -1124,11 +1141,15 @@ async function postJson(path, body, timeoutMs = 90000) {
   try {
     const res = await fetch(`${API}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || `אירעה שגיאה (${res.status}). נסו שוב.`);
+    if (!res.ok) {
+      // a gateway error with no message (the server is waking up / restarting) is worth trying again too
+      const retry = Number(data.retry) || (!data.message && res.status >= 502 ? 15 : 0);
+      throw Object.assign(new Error(data.message || `אירעה שגיאה (${res.status}). נסו שוב.`), { retry });
+    }
     return data;
   } catch (e) {
-    if (e.name === 'AbortError') throw new Error('הניתוח לוקח יותר מדי זמן. נסו שוב.');
-    if (e instanceof TypeError) throw new Error('אין חיבור לשרת. נסו שוב.');
+    if (e.name === 'AbortError') throw Object.assign(new Error('הניתוח לוקח יותר מדי זמן.'), { retry: 5 });
+    if (e instanceof TypeError) throw Object.assign(new Error('אין חיבור לשרת.'), { retry: 10 });
     throw e;
   } finally {
     clearTimeout(timer);
@@ -1345,6 +1366,87 @@ function translationSection(entry) {
   return box;
 }
 
+const ANALYZE_LABEL = '✨ ניתוח AI להקשר ההודעה';
+const ANALYZE_BUSY = '⏳ מנתח את ההודעה…';
+const anaJobs = new Map(); // entry id → { busy, error, retryAt, tries, timer } – the analysis being asked for (this session)
+const MAX_AUTO_RETRIES = 4;
+/** Asks the server for the analysis; passing errors (busy model, server waking up, no connection) are retried by themselves. */
+async function requestAnalysis(entry) {
+  const a = entry.a;
+  const spec = specOf(a?.imagePath);
+  if (!spec) return;
+  const job = anaJobs.get(entry.id) || { tries: 0 };
+  if (job.busy) return;
+  clearTimeout(job.timer);
+  Object.assign(job, { busy: true, error: '', retryAt: 0 });
+  anaJobs.set(entry.id, job);
+  render();
+  const wanted = a.replyLanguage || replyLang || undefined;
+  try {
+    const r = await postJson('/api/analysis', { spec, letter: letterOf(entry), replyLanguage: wanted });
+    anaJobs.delete(entry.id);
+    delete entry.anaDeleted;
+    Object.assign(a, {
+      explained: true, explanation: r.explanation, translation: r.translation, keyQuote: r.keyQuote, sourceLanguage: r.sourceLanguage,
+      provider: r.provider, analysisLanguage: (r.replyLanguage || wanted || '').slice(0, 2),
+      highlights: r.highlights || [], sourcesFound: r.sourcesFound || 0, sourcesTotal: r.sourcesTotal || 0, // the passages the explanation rests on
+    });
+    syncEntry(entry);
+    entry.showMore = true; entry.analysisOpen = true; entry.translationOpen = true; // just asked for: shown open
+  } catch (e) {
+    job.busy = false; job.tries += 1;
+    job.error = e.message;
+    if (e.retry && job.tries <= MAX_AUTO_RETRIES) {
+      job.error = e.message.replace(/\s*נסו שוב[^.]*\.?\s*$/, ''); // the countdown below says when
+      const wait = Math.min(60, e.retry * job.tries);
+      job.retryAt = Date.now() + wait * 1000;
+      job.timer = setTimeout(() => { job.retryAt = 0; requestAnalysis(entry); }, wait * 1000);
+      retryTicker();
+    } else if (e.retry) job.error = `${e.message} אפשר לנסות שוב בלחיצה.`;
+  }
+  render();
+}
+function cancelAnalysisRetry(entry) {
+  const job = anaJobs.get(entry.id);
+  if (!job) return;
+  clearTimeout(job.timer);
+  job.retryAt = 0; job.tries = 0;
+  job.error = `${job.error.replace(/ אפשר לנסות שוב בלחיצה\.$/, '')} הניסיון החוזר בוטל.`;
+  render();
+}
+const paintRetryLeft = (n) => { n.textContent = `ניסיון חוזר אוטומטי בעוד ${Math.max(0, Math.ceil((Number(n.dataset.retryAt) - Date.now()) / 1000))} שניות`; };
+let retryTimer = 0;
+/** One clock for every countdown on screen; it stops when none is left. */
+function retryTicker() {
+  if (retryTimer) return;
+  retryTimer = setInterval(() => {
+    const nodes = document.querySelectorAll('.retry-left');
+    nodes.forEach(paintRetryLeft);
+    if (![...anaJobs.values()].some((j) => j.retryAt)) { clearInterval(retryTimer); retryTimer = 0; }
+  }, 1000);
+}
+
+/** An analysis kept apart from the letter in the account (see cloud.saveEntry): brought when looked at, kept in memory. */
+const remoteAna = new Map(); // entry id → { busy } | { error }
+async function loadRemoteAnalysis(entry) {
+  if (remoteAna.has(entry.id)) return;
+  remoteAna.set(entry.id, { busy: true });
+  try {
+    if (!cloud) await loadCloud();
+    const d = await cloud.getAnalysis(entry.conv, entry.id);
+    if (d) {
+      Object.assign(entry.a, d.a || {});
+      if (d.followups?.length) entry.followups = d.followups;
+      entry.anaRemote = true; // not written to the device's storage (store.js) – it is in the account
+    }
+    remoteAna.delete(entry.id);
+    if (!d) remoteAna.set(entry.id, { error: 'הניתוח לא נמצא' });
+  } catch (e) {
+    remoteAna.set(entry.id, { error: e?.code === 'permission-denied' ? 'אין הרשאה' : 'אין חיבור' });
+  }
+  renderSoon();
+}
+
 function analysisSection(entry) {
   const a = entry.a;
   const conv = convById(entry.conv);
@@ -1352,30 +1454,38 @@ function analysisSection(entry) {
   const spec = specOf(a.imagePath);
   const box = el('div', { className: 'analysis reading' });
 
+  if (!a.explanation && a.anaRef) { // saved apart in the account: brought only when looked at
+    const job = remoteAna.get(entry.id);
+    if (job?.error) {
+      const again = el('button', { type: 'button', className: 'link-btn', textContent: 'ניסיון נוסף' });
+      again.addEventListener('click', () => { remoteAna.delete(entry.id); loadRemoteAnalysis(entry); });
+      box.append(el('div', { className: 'note' }, `לא ניתן היה להביא את הניתוח (${job.error}). `, again));
+    } else {
+      box.append(el('div', { className: 'note', textContent: '⏳ מביא את הניתוח…' }));
+      loadRemoteAnalysis(entry);
+    }
+    return box;
+  }
   if (!a.explanation) {
     if (!canAsk) { box.append(el('div', { className: 'note', textContent: 'עדיין לא נעשה ניתוח לעמוד זה.' })); return box; }
-    const btn = el('button', { type: 'button', className: 'analyze-btn', textContent: '✨ הסבר, תרגום וניתוח העמוד' });
+    const job = anaJobs.get(entry.id);
+    const btn = el('button', { type: 'button', className: 'analyze-btn', textContent: job?.busy ? ANALYZE_BUSY : ANALYZE_LABEL, disabled: !!job?.busy });
     const status = el('div', { className: 'note' });
     if (!spec) { btn.disabled = true; status.textContent = 'לא זמין לתשובות ישנות.'; }
-    btn.addEventListener('click', async () => {
-      btn.disabled = true; btn.textContent = '⏳ מנתח את העמוד…'; status.textContent = '';
-      const wanted = a.replyLanguage || replyLang || undefined;
-      try {
-        const r = await postJson('/api/analysis', { spec, letter: letterOf(entry), replyLanguage: wanted });
-        Object.assign(a, {
-          explained: true, explanation: r.explanation, translation: r.translation, keyQuote: r.keyQuote, sourceLanguage: r.sourceLanguage,
-          provider: r.provider, analysisLanguage: (r.replyLanguage || wanted || '').slice(0, 2),
-          highlights: r.highlights || [], sourcesFound: r.sourcesFound || 0, sourcesTotal: r.sourcesTotal || 0, // the passages the explanation rests on
-        });
-        syncEntry(entry);
-        entry.showMore = true; entry.analysisOpen = true; entry.translationOpen = true; // just asked for: shown open
-        render();
-      } catch (e) {
-        btn.disabled = false; btn.textContent = '✨ הסבר, תרגום וניתוח העמוד';
-        status.textContent = e.message;
-      }
-    });
+    btn.addEventListener('click', () => requestAnalysis(entry));
     box.append(btn, status);
+    if (job?.error) {
+      status.append(el('span', { textContent: job.error }));
+      if (job.retryAt) {
+        // passing trouble (a busy model, the server waking up): counts down and tries again, unless cancelled
+        const left = el('span', { className: 'retry-left' });
+        left.dataset.retryAt = String(job.retryAt);
+        const cancel = el('button', { type: 'button', className: 'link-btn', textContent: 'ביטול' });
+        cancel.addEventListener('click', () => cancelAnalysisRetry(entry));
+        status.append(el('div', { className: 'retry-row' }, left, cancel));
+        paintRetryLeft(left);
+      }
+    }
     return box;
   }
 
@@ -1389,7 +1499,10 @@ function analysisSection(entry) {
     for (const k of ['explanation', 'keyQuote', 'sourceLanguage', 'analysisLanguage', 'provider', 'highlights', 'sourcesFound', 'sourcesTotal']) delete a[k];
     a.explained = false;
     delete entry.followups;
+    if (a.anaRef) entry.anaDeleted = true; // its document in the account goes too (cloud.saveEntry copies the entry at once)
+    delete entry.anaRemote;
     syncEntry(entry);
+    delete entry.anaDeleted; delete a.anaRef;
     render();
   });
 
@@ -1475,6 +1588,26 @@ function analysisSection(entry) {
   return box;
 }
 
+/**
+ * After a section of a message opens: scrolls the chat so the message's bottom edge is in sight – but never so far
+ * that `keep` (the analysis button) leaves the top of the screen.
+ */
+function revealBubble(bubble, keep) {
+  requestAnimationFrame(() => {
+    const box = $('chat').getBoundingClientRect();
+    const r = bubble.getBoundingClientRect();
+    let by = r.bottom + 12 - box.bottom;
+    if (by <= 0) return;
+    if (keep) by = Math.min(by, keep.getBoundingClientRect().top - box.top - 12);
+    if (by > 0) $('chat').scrollBy({ top: by, behavior: 'smooth' });
+  });
+}
+
+/** Once per device: how to move the page in the chat (a quick sideways move is left to the chat). */
+function pageHint() {
+  try { if (localStorage.getItem('mlr-page-hint')) return; localStorage.setItem('mlr-page-hint', '1'); } catch { return; }
+  toast('להזזת העמוד: הזיזו לאט, או השאירו את האצבע רגע על העמוד ואז הזיזו. הקשה – מסך מלא.', null, 6000);
+}
 const pageViews = new Map(); // entry id → { z: zoom of the page in the chat, spec shown, x / y: where it was scrolled }
 const ZOOM_MAX = 4;
 function answerBubble(entry) {
@@ -1540,6 +1673,35 @@ function answerBubble(entry) {
       zoomTo(pin.z * (dist(e) / pin.d), cx, cy);
     }, { passive: false });
     for (const ev of ['touchend', 'touchcancel']) scroller.addEventListener(ev, (e) => { if (e.touches.length < 2) pin = null; }, { passive: true });
+  }
+  { // One finger on the page: the chat scrolls, unless the move is a gentle sideways one, or the finger rested on
+    // the page a moment before moving – then the page itself moves (any way). Quick or wide moves are the chat's.
+    const HOLD_MS = 280, GENTLE = 0.7; // px / ms
+    let g = null;
+    scroller.addEventListener('touchstart', (e) => {
+      g = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY, t: performance.now(), mode: '', sx: scroller.scrollLeft, sy: scroller.scrollTop } : null;
+    }, { passive: true });
+    scroller.addEventListener('touchmove', (e) => {
+      if (!g || e.touches.length !== 1) { g = null; return; }
+      const dx = e.touches[0].clientX - g.x, dy = e.touches[0].clientY - g.y;
+      if (!g.mode) {
+        const d = Math.hypot(dx, dy);
+        if (d < 6) return;
+        const held = performance.now() - g.t;
+        const speed = d / Math.max(16, held);
+        const sideways = Math.abs(dx) > Math.abs(dy) * 1.3;
+        g.mode = held >= HOLD_MS || (sideways && speed < GENTLE) ? 'page' : 'chat';
+        if (g.mode === 'page') pageWrap.classList.add('grabbing');
+        else if (sideways) pageHint();
+      }
+      if (g.mode !== 'page' || !e.cancelable) return;
+      e.preventDefault();
+      scroller.scrollLeft = g.sx - dx;
+      scroller.scrollTop = g.sy - dy;
+    }, { passive: false });
+    const end = () => { g = null; pageWrap.classList.remove('grabbing'); };
+    scroller.addEventListener('touchend', end, { passive: true });
+    scroller.addEventListener('touchcancel', end, { passive: true });
   }
   { // the rail: + on top, − at the bottom, a dotted track between them (drag or tap on it)
     const plus = el('button', { type: 'button', className: 'zr-btn', textContent: '+', title: 'הגדלה' });
@@ -1613,7 +1775,14 @@ function answerBubble(entry) {
   more.open = !!entry.showMore;
   // the tags sit right under the row with the star, whether the row is open or closed
   const placeTags = () => { if (more.open) summary.after(wrap); else more.after(wrap); };
-  more.addEventListener('toggle', () => { entry.showMore = more.open; save(); placeTags(); });
+  // (a toggle event also comes when the section is drawn open again – only the user's tap scrolls)
+  let tapped = false;
+  summary.addEventListener('click', () => { tapped = true; });
+  more.addEventListener('toggle', () => {
+    entry.showMore = more.open; save(); placeTags();
+    if (more.open && tapped) revealBubble(bubble, more.querySelector('.analysis'));
+    tapped = false;
+  });
 
   const fold = chevron(true, `a:${entry.id}`, { title: 'מזעור המענה' });
   fold.addEventListener('click', () => { turnChev(`a:${entry.id}`); collapseEntry(entry); save(); render(); });
@@ -1810,6 +1979,11 @@ function watchOne(id) {
       const merged = list.map((d) => {
         const before = keep.get(d.id);
         const fresh = d.a && !before?.a && !inFlight.has(d.id) && conv?.readTs && d.ts > conv.readTs - 5 * 60e3;
+        // an analysis kept apart in the account (a.anaRef) that this device already has stays with the letter
+        if (d.a?.anaRef && !d.a.explanation && before?.a?.explanation) {
+          for (const k of ['explanation', 'translation', 'keyQuote', 'highlights', 'sourcesFound', 'sourcesTotal']) if (before.a[k] !== undefined) d.a[k] = before.a[k];
+          if (before.followups && !d.followups) d.followups = before.followups;
+        }
         const e = Object.assign(before || {}, d, { conv: id }); // keeps fav / collapsed / unread
         if (fresh && !(view.name === 'chat' && view.id === id && !document.hidden)) { e.unread = true; collapseEntry(e); }
         if (fresh) SOUND.answer();
@@ -1923,7 +2097,7 @@ $('reply-cancel').addEventListener('click', () => setReply(null));
 function swipeToReply(node, target) {
   let t = null; let dx = 0; let horizontal = false;
   node.addEventListener('touchstart', (e) => {
-    const inner = e.target.closest?.('.letter-body, textarea, select, button, a, input');
+    const inner = e.target.closest?.('.letter-body, .page-wrap, .letters-peek, textarea, select, button, a, input');
     t = e.touches.length === 1 && !inner && !selecting() && !markerMode && getSelection().isCollapsed
       ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
     dx = 0; horizontal = false;
@@ -2994,7 +3168,7 @@ function convMenuItems(conv) {
     contacts.length && { info: 'שיתוף ישיר, בלי קישור, עם:' },
     contacts.map((c) => ({ label: c.name || 'משתתף', face: c, onClick: () => shareWithContact(conv, c) })),
     owner && { label: '🔗 העתקת קישור לשיחה', onClick: () => copyConvLink(conv) },
-    owner && (isShared(conv) || conv.inviteToken) && { label: '✋ הפסקת השיתוף', onClick: () => stopSharingConv(conv) },
+    owner && isShared(conv) && { label: '✋ הפסקת השיתוף', onClick: () => stopSharingConv(conv) }, // only when someone else is in it
     { label: conv.archived ? '📤 הוצאה מהארכיון' : '🗄 העברה לארכיון', onClick: () => toggleArchive([conv]) },
     { label: conv.locked ? '🔓 ביטול נעילה' : '🔒 נעילת השיחה (במכשיר זה)', onClick: () => toggleLock([conv]) },
     { label: !conv.cloud ? '🗑 גניזת השיחה' : owner ? '🗑 גניזת השיחה לכולם' : '🚪 יציאה מהשיחה', danger: true, onClick: () => deleteConvs([conv]) },
@@ -3009,14 +3183,17 @@ function homeMenuItems() {
 /** Minimizes (or expands) every letter-and-answer of a conversation; kept on this device. */
 function collapseAll(conv, on) {
   for (const e of entriesOf(conv.id)) if (e.a) { if (on) collapseEntry(e); else { delete e.collapsed; setRead(e); } }
-  save(); render();
+  save(); render({ scroll: view.name === 'chat' && view.id === conv.id }); // to the last letter of the chat
 }
 function paintCollapseAll(conv) {
   const answered = conv ? entriesOf(conv.id).filter((e) => e.a) : [];
   const all = answered.length && answered.every((e) => e.collapsed);
   const b = $('collapse-all');
   b.hidden = !answered.length;
-  b.textContent = all ? '⊞' : '⊟';
+  // the box with a small double arrow: pointing in = minimize all, pointing out = expand all
+  b.innerHTML = `<span class="ca-box">${all ? '⊞' : '⊟'}</span><svg class="ca-arrow" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="${all
+    ? 'M12 5.83 15.17 9l1.41-1.41L12 3 7.41 7.59 8.83 9 12 5.83zm0 12.34L8.83 15l-1.41 1.41L12 21l4.59-4.59L15.17 15 12 18.17z'
+    : 'M7.41 18.59 8.83 20 12 16.83 15.17 20l1.41-1.41L12 14l-4.59 4.59zm9.18-13.18L15.17 4 12 7.17 8.83 4 7.41 5.41 12 10l4.59-4.59z'}"/></svg>`;
   b.title = all ? 'הרחבת כל ההתכתבויות' : 'מזעור כל ההתכתבויות';
   b.setAttribute('aria-label', b.title);
 }
@@ -3586,6 +3763,7 @@ const growInput = () => { input.style.height = 'auto'; input.style.height = `${i
 input.addEventListener('input', () => { growInput(); paintOpeners(); paintSend(); });
 input.addEventListener('focus', () => { paintOpeners(); setTimeout(() => { growInput(); scrollDown(); }, 300); }); // after the keyboard opens
 input.addEventListener('blur', () => { $('openers').hidden = true; });
+const emoji = setupEmoji({ input, button: $('emoji-btn'), onInput: () => { growInput(); paintSend(); } });
 
 // ---------- phrases for the letter, offered as chips above the letter box: an opening first, then by the stage of the writing ----------
 const DEFAULT_OPENING = 'לכבוד הרבי מלך המשיח שליט"א';
@@ -3711,12 +3889,33 @@ const autoArchiveNow = () => { if (autoArchive() && ['list', 'archive'].includes
 document.addEventListener('visibilitychange', () => { if (!document.hidden) autoArchiveNow(); });
 setInterval(autoArchiveNow, 3600e3);
 for (const e of state.entries.filter((x) => x.pending && !x.a)) requestAnswer(e); // the app was closed while waiting
+// Wakes the server as the app opens (and when it comes back after a while): Render's free instance sleeps, and the
+// first request after that takes about a minute – long enough for an analysis to fail.
+let warmedAt = 0;
+const warmUp = () => {
+  if (!API || Date.now() - warmedAt < 10 * 60e3) return;
+  warmedAt = Date.now();
+  fetch(`${API}/api/warmup`, { cache: 'no-store' }).catch(() => { warmedAt = 0; });
+};
+warmUp();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) warmUp(); });
 if (isNativeApp) setupNativeApp();
 { // the first screen is drawn: the opening icon fades out
   const splash = $('splash');
   if (splash) requestAnimationFrame(() => { splash.classList.add('out'); setTimeout(() => splash.remove(), 400); });
 }
-if (!isNativeApp && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+if (!isNativeApp && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  // a new version of the app arrived in the background: the banner offers to switch to it now
+  const offerReload = () => {
+    $('update-text').textContent = 'גרסה חדשה של האפליקציה מוכנה';
+    $('update-now').textContent = 'רענון';
+    $('update-now').hidden = false;
+    $('update-now').onclick = () => location.reload();
+    $('update-banner').hidden = false;
+  };
+  navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.shellUpdated) offerReload(); });
+}
 
 // ---------- Android app: settings and updates ----------
 async function setupNativeApp() {
@@ -3751,6 +3950,7 @@ async function setupNativeApp() {
   AppInfo.addListener('backButton', () => {
     if (closeLightbox()) return;
     if (closePhoto()) return;
+    if (emoji.close()) return;
     if (dialog.open) { dialog.close(); return; }
     if (menuOpen()) { closeMenu(); return; }
     if ($('move-dialog').open) { $('move-dialog').close(); return; }
@@ -3766,6 +3966,10 @@ async function setupNativeApp() {
   try { $('auto-check').checked = localStorage.getItem('mlr-auto-update') !== 'off'; } catch { /* ignore */ }
   $('auto-check').addEventListener('change', (e) => {
     try { localStorage.setItem('mlr-auto-update', e.target.checked ? 'on' : 'off'); } catch { /* ignore */ }
+  });
+  try { $('auto-install').checked = localStorage.getItem('mlr-auto-install') !== 'off'; } catch { /* ignore */ }
+  $('auto-install').addEventListener('change', (e) => {
+    try { localStorage.setItem('mlr-auto-install', e.target.checked ? 'on' : 'off'); } catch { /* ignore */ }
   });
 
   /**
@@ -3783,7 +3987,11 @@ async function setupNativeApp() {
     installBtn.hidden = phase !== 'available';
     installBtn.textContent = latest ? `הורדה והתקנה של גרסה ${latest.versionName}` : 'הורדה והתקנה';
     bar.hidden = phase !== 'downloading';
-    $('update-banner').hidden = phase !== 'available' || dialog.open;
+    // the banner on the main screen: a new version (with its button), or the download going on
+    $('update-banner').hidden = !['available', 'downloading'].includes(phase) || dialog.open;
+    $('update-now').hidden = phase !== 'available';
+    if (phase === 'downloading') $('update-text').textContent = `מוריד את העדכון${latest ? ` ${latest.versionName}` : ''}… ${bar.value || 0}%`;
+    else if (latest) $('update-text').textContent = `גרסה חדשה ${latest.versionName} זמינה`;
   }
   const openSettings = () => {
     $('server-input').value = API;
@@ -3795,25 +4003,58 @@ async function setupNativeApp() {
   nativeSettings = openSettings;
   dialog.addEventListener('close', () => paintUpdate());
 
+  let checkedAt = 0;
+  /** Resolves true when the check was answered (a new version or not), false when the server could not be reached. */
   async function check({ quiet = false } = {}) {
-    if (phase === 'downloading') return;
-    if (!API) { if (!quiet) paintUpdate('idle', 'יש להגדיר קודם את כתובת השרת.'); return; }
+    if (phase === 'downloading') return true;
+    if (!API) { if (!quiet) paintUpdate('idle', 'יש להגדיר קודם את כתובת השרת.'); return true; }
     if (!quiet) paintUpdate('checking', '');
     try {
       const res = await fetch(`${API}/api/app/latest`, { cache: 'no-store' });
       const v = await res.json();
-      if (!v.available) { if (!quiet) paintUpdate('idle', 'לא נמצאה גרסה בשרת.'); return; }
+      checkedAt = Date.now();
+      if (!v.available) { if (!quiet) paintUpdate('idle', 'לא נמצאה גרסה בשרת.'); return true; }
       if (v.versionCode > current.build) {
+        const fresh = latest?.versionCode !== v.versionCode;
         latest = v;
-        $('update-text').textContent = `גרסה חדשה ${v.versionName} זמינה`;
         paintUpdate('available', `גרסה חדשה זמינה: ${v.versionName} (מותקנת: ${current.version || current.build}).`);
+        if (quiet && fresh) autoInstall();
       } else if (!quiet) {
         paintUpdate('idle', `האפליקציה מעודכנת (${current.version}).`);
       }
+      return true;
     } catch {
       if (!quiet) paintUpdate('idle', 'הבדיקה לא הושלמה (אין חיבור לשרת). אפשר לנסות שוב.');
+      return false;
     }
   }
+  /**
+   * A version found by the automatic check: downloaded at once and handed to Android's installer, so all that is
+   * left is to confirm. Android does not let an app outside the store install itself without that confirmation.
+   * A version the user did not install is not downloaded again for a few hours – the banner stays.
+   */
+  async function autoInstall() {
+    if (!$('auto-install').checked || !latest) return;
+    let tried = null;
+    try { tried = JSON.parse(localStorage.getItem('mlr-auto-tried')); } catch { /* ignore */ }
+    if (tried?.v === latest.versionCode && Date.now() - tried.ts < 6 * 3600e3) { toast(`🔔 גרסה חדשה ${latest.versionName} זמינה`, () => { openSettings(); install(); }); return; }
+    const { allowed } = await Updater.canInstall().catch(() => ({ allowed: false }));
+    if (!allowed) { toast(`🔔 גרסה חדשה ${latest.versionName} זמינה – לחצו "הורדה והתקנה"`, null, 5000); return; }
+    try { localStorage.setItem('mlr-auto-tried', JSON.stringify({ v: latest.versionCode, ts: Date.now() })); } catch { /* ignore */ }
+    toast(`⬇️ מוריד את הגרסה החדשה ${latest.versionName}…`);
+    install();
+  }
+  /** On opening, and when the app comes back to the front after an hour: the server may be asleep, so a failed check is tried again. */
+  async function autoCheck() {
+    if (!$('auto-check').checked) return;
+    for (const wait of [0, 20e3, 60e3]) {
+      if (wait) await new Promise((r) => { setTimeout(r, wait); });
+      if (await check({ quiet: true })) return;
+    }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && Date.now() - checkedAt > 3600e3 && phase !== 'downloading') autoCheck();
+  });
 
   async function install() {
     if (!latest || phase === 'downloading') return;
@@ -3827,7 +4068,7 @@ async function setupNativeApp() {
     bar.value = 0;
     $('update-detail').textContent = '';
     paintUpdate('downloading', 'מוריד את העדכון…');
-    const sub = await Updater.addListener('progress', ({ percent }) => { bar.value = percent; status(`מוריד… ${percent}%`); });
+    const sub = await Updater.addListener('progress', ({ percent }) => { bar.value = percent; status(`מוריד… ${percent}%`); paintUpdate(); });
     try {
       await Updater.downloadAndInstall({ url: `${API}${latest.downloadPath}`, expectedSize: latest.size || 0 });
       paintUpdate('done', 'ההורדה הסתיימה – אשרו את ההתקנה בחלון שנפתח.');
@@ -3861,5 +4102,5 @@ async function setupNativeApp() {
   $('update-now').addEventListener('click', () => { openSettings(); install(); });
   paintUpdate('idle', '');
 
-  if ($('auto-check').checked) check({ quiet: true });
+  autoCheck();
 }

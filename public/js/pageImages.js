@@ -42,3 +42,32 @@ export function loadPageImage(url) {
   job.catch(() => {}).finally(() => pageImgLoads.delete(url));
   return job;
 }
+
+/**
+ * One page of a spread, cut on the device from the spread's image (the one the chat already shows), so the
+ * full-screen page opens at once instead of waiting for the server to draw that half. The left half is the left
+ * page. Falls back to the server's `?side=` image (`fallback`) when the cut is not possible.
+ */
+const halves = new Map(); // url#side → object URL
+export async function loadPageHalf(url, side, fallback) {
+  const key = `${url}#${side}`;
+  if (halves.has(key)) return halves.get(key);
+  try {
+    const local = await loadPageImage(url);
+    const im = new Image();
+    im.src = local;
+    await im.decode();
+    const w = Math.round(im.naturalWidth / 2), h = im.naturalHeight;
+    if (!w || !h) throw new Error('EMPTY');
+    const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+    canvas.getContext('2d').drawImage(im, side === 'right' ? -w : 0, 0);
+    const blob = await new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('BLOB'))), 'image/png'));
+    const out = URL.createObjectURL(blob);
+    halves.set(key, out);
+    return out;
+  } catch {
+    return loadPageImage(fallback);
+  }
+}
+/** True when the image is already on the device (shown at once). */
+export const pageImageReady = (url) => pageImgs.has(url);
